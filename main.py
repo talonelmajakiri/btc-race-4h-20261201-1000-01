@@ -19,6 +19,16 @@ Idea, from my own read of the 24h dev window (30 Nov 10:00 UTC - 1 Dec 10:00 UTC
 
 Deterministic: no clock, no environment, no randomness; every decision is a
 pure function of the bars seen so far.
+
+v2 (revision, 1 Dec): the dev window's losing blocks were all flat/down
+regimes where the core fallback bought into a downtrend at bar 90 and the
+quietest block made only 23 trades. v2 gates the fallback on "not a clear
+downtrend" (price below the long average while the slow EMA is still
+falling), and adds a pace-aware filler scalp so a quiet 4h window still
+clears the 20-trade bar (target >= 28 trades per 240 bars). An early core
+exit at -150/-200 bps was tried and rejected: it cut a core that then
+recovered with the drift (full-window PnL +9.56 -> +0.71/-150, +6.79/-200),
+so the 300 bps stops stay.
 """
 
 import os
@@ -46,6 +56,13 @@ SCALP_MAX_HOLD = 10             # bars, then exit the scalp
 SCALP_COOLDOWN = 1              # bars after a scalp exit before the next
 CORE_DROP_BPS = 300             # core exit: this far below its peak (bps)
 CORE_HARD_SL_BPS = 300          # core exit: this far below its fill (bps)
+FILL_UP_BPS = 3                 # 3-bar rise (bps) that arms a filler buy
+FILL_TP_BPS = 10                # filler take-profit vs its fill (bps)
+FILL_SL_BPS = 8                 # filler stop-loss vs its fill (bps)
+FILL_MAX_HOLD = 6               # bars, then exit the filler
+PACE_TARGET = 28                # trades wanted per 240-bar window
+PACE_WINDOW = 240               # bars in a race window
+PACE_LAG = 3                    # filler arms when this far behind pace
 
 
 class Bot:
@@ -64,6 +81,10 @@ class Bot:
         self.cool_until = -1    # no new scalp before this bar
         self.pending = {}       # client_id -> role for orders awaiting fill
         self.seq = -1
+        self.slow_prev = None     # slow EMA one bar ago (downtrend slope)
+        self.slow_slope = 0.0     # slow EMA change this bar (price units)
+        self.trades = 0           # filled orders so far (race counts these)
+        self.scalp_filler = False # True when the open scalp is a filler
 
     # -- helpers ---------------------------------------------------------
     def _long_avg(self):
@@ -98,6 +119,7 @@ class Bot:
             if f.get("status") != "filled":
                 self.pending.pop(f.get("client_id"), None)
                 continue
+            self.trades += 1
             role = self.pending.pop(f.get("client_id"), None)
             if role is None:
                 continue
@@ -110,9 +132,16 @@ class Bot:
                 self.scalp_qty = int(f["qty"])
                 self.scalp_entry = int(f["price"])
                 self.scalp_bar = self.seq
+                self.scalp_filler = False
+            elif role == "fill":
+                self.scalp_qty = int(f["qty"])
+                self.scalp_entry = int(f["price"])
+                self.scalp_bar = self.seq
+                self.scalp_filler = True
             elif role == "xscalp":
                 self.scalp_qty = 0
                 self.scalp_entry = 0
+                self.scalp_filler = False
                 self.cool_until = self.seq + SCALP_COOLDOWN
             elif role == "xcore":
                 self.core_qty = 0
@@ -121,6 +150,7 @@ class Bot:
                 self.core_peak = 0
                 self.scalp_qty = 0
                 self.scalp_entry = 0
+                self.scalp_filler = False
 
     # -- decision --------------------------------------------------------
     def on_batch(self, state, batch):
@@ -133,11 +163,15 @@ class Bot:
         if self.fast is None:
             self.fast = float(close)
             self.slow = float(close)
+            self.slow_prev = self.slow
+            self.slow_slope = 0.0
         else:
             kf = 2.0 / (FAST_N + 1)
             ks = 2.0 / (SLOW_N + 1)
             self.fast = close * kf + self.fast * (1.0 - kf)
+            self.slow_prev = self.slow
             self.slow = close * ks + self.slow * (1.0 - ks)
+            self.slow_slope = self.slow - self.slow_prev
         self.long_sum += close
         if len(self.closes) > LONG_N:
             self.long_sum -= self.closes[-LONG_N - 1]
@@ -158,11 +192,19 @@ class Bot:
             self.core_peak = max(self.core_peak, close)
 
         uptrend = self.fast > self.slow
+        long_avg = self._long_avg()
+        above_long = long_avg is None or close >= long_avg
 
         # --- core exit: a real breakdown only --------------------------
         if self.core_open:
             drop_from_peak = (self.core_peak - close) * 10000 // self.core_peak
             drop_from_entry = (self.core_entry - close) * 10000 // self.core_entry
+            # (v2 experiment, rejected: an early exit at -150/-200 bps
+            # once the trend flipped down cut a core that then recovered
+            # with the drift — full-window PnL fell +9.56 -> +0.71/-150,
+            # +6.79/-200. The drift is the profit source, so the 300 bps
+            # stops stay and the downtrend protection lives in the entry
+            # gate instead.)
             if (not uptrend and drop_from_peak >= CORE_DROP_BPS) or \
                     drop_from_entry >= CORE_HARD_SL_BPS:
                 # Sell the whole position (core + any scalp still open).
@@ -173,15 +215,20 @@ class Bot:
         if self.scalp_qty > 0 and self.scalp_entry > 0:
             gain = (close - self.scalp_entry) * 10000 // self.scalp_entry
             held_bars = self.seq - self.scalp_bar
-            if gain >= SCALP_TP_BPS or gain <= -SCALP_SL_BPS or \
-                    held_bars >= SCALP_MAX_HOLD or not uptrend:
+            tp = FILL_TP_BPS if self.scalp_filler else SCALP_TP_BPS
+            sl = FILL_SL_BPS if self.scalp_filler else SCALP_SL_BPS
+            hold = FILL_MAX_HOLD if self.scalp_filler else SCALP_MAX_HOLD
+            if gain >= tp or gain <= -sl or \
+                    held_bars >= hold or not uptrend:
                 return [self._sell(self.scalp_qty, "xscalp")]
 
         # --- core entry ---------------------------------------------------
         if not self.core_open:
-            long_avg = self._long_avg()
-            above_long = long_avg is None or close >= long_avg
-            if (uptrend and above_long and self.seq >= 12) or self.seq >= CORE_FALLBACK_BAR:
+            # The fallback must not buy into a clear downtrend: price
+            # below the long average while the slow EMA is still falling.
+            downtrend = (not above_long) and self.slow_slope < 0
+            if (uptrend and above_long and self.seq >= 12) or \
+                    (self.seq >= CORE_FALLBACK_BAR and not downtrend):
                 room = state.weight_room(SYM)
                 # Keep enough cash aside for one scalp add-on afterwards;
                 # without the reserve a rebuy can leave cash under the $100
@@ -198,6 +245,18 @@ class Bot:
                 notional = min(SCALP_NOTIONAL, state.cash)
                 if notional >= MIN_NOTIONAL:
                     return [self._buy(notional, "scalp")]
+            # --- pace-aware filler: keep the trade count on pace --------
+            # The race needs >= 20 trades per 240 bars; a quiet window
+            # starves the normal scalp, so when we lag the pace, buy a
+            # small burst on a lower threshold with a fast exit. Never
+            # in a strong downtrend (don't catch a falling knife).
+            expected = PACE_TARGET * self.seq // PACE_WINDOW
+            behind = self.trades < expected - PACE_LAG
+            strong_down = (not uptrend) and (not above_long)
+            if behind and not strong_down and burst >= FILL_UP_BPS:
+                notional = min(SCALP_NOTIONAL, state.cash)
+                if notional >= MIN_NOTIONAL:
+                    return [self._buy(notional, "fill")]
         return []
 
 
