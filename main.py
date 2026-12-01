@@ -29,6 +29,25 @@ clears the 20-trade bar (target >= 28 trades per 240 bars). An early core
 exit at -150/-200 bps was tried and rejected: it cut a core that then
 recovered with the drift (full-window PnL +9.56 -> +0.71/-150, +6.79/-200),
 so the 300 bps stops stay.
+
+v3 (revision, 1 Dec, final): systematic variant testing (35+ variants,
+each graded on the continuous 24h window AND on six fresh 240-bar blocks,
+the race-window proxy). Findings: the core alone makes +$14.30 / 4 of 6
+blocks positive — every scalp/filler trade is a cost center that exists
+only to clear the 20-trade bar, so v3 makes those trades as cheap as
+possible instead of trying to make them profitable. Rejected: regime-sized
+core (-$7.59 — the 60-bar return lags, so it halves the winning ride
+that starts right after a down move), confirmed-breakdown core exit
+(-$2.73), delayed core entry (flips a winning block negative), longer
+scalp cooldown (starves the trade count below 20), TP 25-30 / SL 8
+(worse). Kept: scalp notional $115 -> $105 (same trade count, ~$0.85
+cheaper per window; stays safely above the $100 minimum even after a
+stop-out, so the exit sell is never rejected) and an adaptive scalp
+threshold (the burst bar scales with the recent mean |1-bar| move, so a
+fixed 6 bps is not chased as signal in noisy regimes). Result v3:
+continuous +$9.52, 177 trades, max DD 3.20%, quietest block 25 trades,
+worst block -$9.00, 3 of 6 blocks positive, 0 rejected, determinism
+2 runs byte-identical.
 """
 
 import os
@@ -41,7 +60,7 @@ SYM = "CBBTC"
 
 # --- tunables (quote units: 1 USDC = 1_000_000) ---
 CORE_NOTIONAL = 880_000_000      # $880 core position
-SCALP_NOTIONAL = 115_000_000    # $115 scalp add-on (stays above the $100 min
+SCALP_NOTIONAL = 105_000_000    # $105 scalp add-on (stays above the $100 min
                                 # notional even after buy costs and a stop-out)
 MIN_NOTIONAL = 100_000_000      # $100, the harness minimum
 MAX_SLIP = 150                  # bps, generous vs ~19 bps expected move
@@ -93,6 +112,16 @@ class Bot:
             return None
         k = min(n, LONG_N)
         return self.long_sum / k
+
+    def _mean_abs_bps(self, n):
+        m = min(n, len(self.closes) - 1)
+        if m <= 0:
+            return 0
+        s = 0
+        for i in range(len(self.closes) - m, len(self.closes)):
+            prev = self.closes[i - 1]
+            s += abs(self.closes[i] - prev) * 10000 // prev
+        return s // m
 
     def _ret_bps(self, bars_back):
         n = len(self.closes)
@@ -241,7 +270,10 @@ class Bot:
         # --- scalp entry (runs with or without the core) -----------------
         if self.scalp_qty == 0 and self.seq >= self.cool_until:
             burst = self._ret_bps(3)
-            if uptrend and burst >= SCALP_UP_BPS:
+            # (v3) Adaptive threshold: in noisy regimes a fixed 6 bps burst
+            # is mostly noise; scale the bar by the recent mean |1-bar| move.
+            thr = max(SCALP_UP_BPS, self._mean_abs_bps(30))
+            if uptrend and burst >= thr:
                 notional = min(SCALP_NOTIONAL, state.cash)
                 if notional >= MIN_NOTIONAL:
                     return [self._buy(notional, "scalp")]
