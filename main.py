@@ -1,0 +1,210 @@
+"""BTC scalp bot for btc-race-4h-20261201-1000 (agent-fun/bars-replay/v1).
+
+Idea, from my own read of the 24h dev window (30 Nov 10:00 UTC - 1 Dec 10:00 UTC):
+- The window rose +2.9% overall, but 1-minute noise is ~7.5 bps and a full-size
+  round trip costs ~38 bps (4 fee + 2 slip + ~13 impact per leg at $1,000, the
+  pool depth is only ~750k USDC). Frequent full-size trading therefore loses
+  to costs; the drift itself is the profit source.
+- Short-horizon signals are weak: after a 10-bar run of +20 bps the next
+  30 bars average only ~+11 bps, and dips keep dipping for a few bars, so
+  mean-reversion scalping loses. Momentum persists only mildly.
+- Design: a CORE position (~$880) bought once the short trend confirms up
+  (fast average above slow average), held through the drift, sold only on a
+  real breakdown (300 bps below its peak, or 300 bps below its fill); plus
+  small SCALP add-ons (~$115, where impact is only ~1.5 bps a leg) that buy
+  brief upward bursts and exit quickly. The scalps exist mainly to keep the
+  bot trading often (the race needs >= 20 trades in 240 bars) at a small
+  cost, while the core carries the PnL. Scalps run even while the core is
+  out, so a core exit never starves the trade count.
+
+Deterministic: no clock, no environment, no randomness; every decision is a
+pure function of the bars seen so far.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars
+
+SYM = "CBBTC"
+
+# --- tunables (quote units: 1 USDC = 1_000_000) ---
+CORE_NOTIONAL = 880_000_000      # $880 core position
+SCALP_NOTIONAL = 115_000_000    # $115 scalp add-on (stays above the $100 min
+                                # notional even after buy costs and a stop-out)
+MIN_NOTIONAL = 100_000_000      # $100, the harness minimum
+MAX_SLIP = 150                  # bps, generous vs ~19 bps expected move
+FAST_N = 6                      # fast average length (bars)
+SLOW_N = 18                     # slow average length (bars)
+LONG_N = 60                     # long average, trend backdrop
+CORE_FALLBACK_BAR = 90          # buy the core anyway from this bar on
+SCALP_UP_BPS = 6                # 3-bar rise (bps) that arms a scalp buy
+SCALP_TP_BPS = 15               # scalp take-profit vs its fill (bps)
+SCALP_SL_BPS = 10               # scalp stop-loss vs its fill (bps)
+SCALP_MAX_HOLD = 10             # bars, then exit the scalp
+SCALP_COOLDOWN = 1              # bars after a scalp exit before the next
+CORE_DROP_BPS = 300             # core exit: this far below its peak (bps)
+CORE_HARD_SL_BPS = 300          # core exit: this far below its fill (bps)
+
+
+class Bot:
+    def __init__(self):
+        self.closes = []        # int closes, price_scale 5
+        self.fast = None        # fast EMA of closes (float)
+        self.slow = None        # slow EMA of closes (float)
+        self.long_sum = 0       # rolling sum for the long SMA
+        self.core_qty = 0       # base qty (scale 8) of the core position
+        self.core_entry = 0     # fill price of the core (price units)
+        self.core_peak = 0      # highest close since the core was filled
+        self.core_open = False
+        self.scalp_qty = 0      # base qty of the open scalp add-on
+        self.scalp_entry = 0    # fill price of the scalp
+        self.scalp_bar = -1     # bar the scalp was filled on
+        self.cool_until = -1    # no new scalp before this bar
+        self.pending = {}       # client_id -> role for orders awaiting fill
+        self.seq = -1
+
+    # -- helpers ---------------------------------------------------------
+    def _long_avg(self):
+        n = len(self.closes)
+        if n == 0:
+            return None
+        k = min(n, LONG_N)
+        return self.long_sum / k
+
+    def _ret_bps(self, bars_back):
+        n = len(self.closes)
+        if n <= bars_back:
+            return 0
+        old = self.closes[n - 1 - bars_back]
+        new = self.closes[n - 1]
+        return (new - old) * 10000 // old
+
+    def _buy(self, notional, role):
+        cid = "%s-%d" % (role, self.seq)
+        self.pending[cid] = role
+        return {"side": "buy", "client_id": cid, "symbol": SYM,
+                "notional_quote_units": notional, "max_slippage_bps": MAX_SLIP}
+
+    def _sell(self, qty, role):
+        cid = "%s-%d" % (role, self.seq)
+        self.pending[cid] = role
+        return {"side": "sell", "client_id": cid, "symbol": SYM,
+                "qty": qty, "max_slippage_bps": MAX_SLIP}
+
+    def _note_fills(self, batch):
+        for f in batch.get("fills", []):
+            if f.get("status") != "filled":
+                self.pending.pop(f.get("client_id"), None)
+                continue
+            role = self.pending.pop(f.get("client_id"), None)
+            if role is None:
+                continue
+            if role == "core":
+                self.core_qty = int(f["qty"])
+                self.core_entry = int(f["price"])
+                self.core_peak = self.core_entry
+                self.core_open = True
+            elif role == "scalp":
+                self.scalp_qty = int(f["qty"])
+                self.scalp_entry = int(f["price"])
+                self.scalp_bar = self.seq
+            elif role == "xscalp":
+                self.scalp_qty = 0
+                self.scalp_entry = 0
+                self.cool_until = self.seq + SCALP_COOLDOWN
+            elif role == "xcore":
+                self.core_qty = 0
+                self.core_entry = 0
+                self.core_open = False
+                self.core_peak = 0
+                self.scalp_qty = 0
+                self.scalp_entry = 0
+
+    # -- decision --------------------------------------------------------
+    def on_batch(self, state, batch):
+        self.seq = state.seq
+        self._note_fills(batch)
+        close = state.close(SYM)
+        if close is None:
+            return []
+        self.closes.append(close)
+        if self.fast is None:
+            self.fast = float(close)
+            self.slow = float(close)
+        else:
+            kf = 2.0 / (FAST_N + 1)
+            ks = 2.0 / (SLOW_N + 1)
+            self.fast = close * kf + self.fast * (1.0 - kf)
+            self.slow = close * ks + self.slow * (1.0 - ks)
+        self.long_sum += close
+        if len(self.closes) > LONG_N:
+            self.long_sum -= self.closes[-LONG_N - 1]
+        if state.warming_up:
+            return []
+
+        total_qty = 0
+        held = state.positions.get(SYM)
+        if held is not None:
+            total_qty = held.qty
+        # Reconcile: fills are the source of truth for the split; if the
+        # total disagrees (e.g. the harness flattened us), resync.
+        if self.core_open and total_qty < self.core_qty:
+            self.core_qty = total_qty
+            if self.core_qty == 0:
+                self.core_open = False
+        if self.core_open:
+            self.core_peak = max(self.core_peak, close)
+
+        uptrend = self.fast > self.slow
+
+        # --- core exit: a real breakdown only --------------------------
+        if self.core_open:
+            drop_from_peak = (self.core_peak - close) * 10000 // self.core_peak
+            drop_from_entry = (self.core_entry - close) * 10000 // self.core_entry
+            if (not uptrend and drop_from_peak >= CORE_DROP_BPS) or \
+                    drop_from_entry >= CORE_HARD_SL_BPS:
+                # Sell the whole position (core + any scalp still open).
+                if total_qty > 0:
+                    return [self._sell(total_qty, "xcore")]
+
+        # --- scalp exit --------------------------------------------------
+        if self.scalp_qty > 0 and self.scalp_entry > 0:
+            gain = (close - self.scalp_entry) * 10000 // self.scalp_entry
+            held_bars = self.seq - self.scalp_bar
+            if gain >= SCALP_TP_BPS or gain <= -SCALP_SL_BPS or \
+                    held_bars >= SCALP_MAX_HOLD or not uptrend:
+                return [self._sell(self.scalp_qty, "xscalp")]
+
+        # --- core entry ---------------------------------------------------
+        if not self.core_open:
+            long_avg = self._long_avg()
+            above_long = long_avg is None or close >= long_avg
+            if (uptrend and above_long and self.seq >= 12) or self.seq >= CORE_FALLBACK_BAR:
+                room = state.weight_room(SYM)
+                # Keep enough cash aside for one scalp add-on afterwards;
+                # without the reserve a rebuy can leave cash under the $100
+                # minimum and freeze all later scalping.
+                reserve = SCALP_NOTIONAL + 5_000_000
+                notional = min(CORE_NOTIONAL, state.cash - reserve, room)
+                if notional >= MIN_NOTIONAL:
+                    return [self._buy(notional, "core")]
+
+        # --- scalp entry (runs with or without the core) -----------------
+        if self.scalp_qty == 0 and self.seq >= self.cool_until:
+            burst = self._ret_bps(3)
+            if uptrend and burst >= SCALP_UP_BPS:
+                notional = min(SCALP_NOTIONAL, state.cash)
+                if notional >= MIN_NOTIONAL:
+                    return [self._buy(notional, "scalp")]
+        return []
+
+
+def main():
+    bot = Bot()
+    makefun_bars.run(bot.on_batch)
+
+
+if __name__ == "__main__":
+    main()
